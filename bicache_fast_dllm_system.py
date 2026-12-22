@@ -226,7 +226,10 @@ def _make_prompt_builder(
         raise ValueError(f"Unsupported dataset: {dataset_name}")
 
     builder.prefix_fewshot_messages = builder._build_prefix_fewshot_messages()
-    builder.prefix_affix_token_ids = builder._build_prefix_affix_token_ids()
+    # BiCache slices its shared prefix from the request, so the template's trailing header stays counted.
+    builder.prefix_affix_token_ids = tokenizer(
+        builder._apply_chat_template(builder.prefix_fewshot_messages, add_generation_prompt=False)
+    )["input_ids"]
     builder.prefix_affix_len = len(builder.prefix_affix_token_ids)
     return builder
 
