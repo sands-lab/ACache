@@ -1343,7 +1343,7 @@ class ACacheEvalHarnessMixin:
                 )
             affix_start = 0
             affix_end = min(affix_length, len(input_ids))
-            if affix_length > 0:
+            if self._has_shared_prefix():
                 expected_affix_ids = affix_state.get("prefix_affix_token_ids")
                 actual_affix_ids = input_ids[affix_start:affix_end]
                 if expected_affix_ids is None:
