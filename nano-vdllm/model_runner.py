@@ -765,7 +765,19 @@ class ModelRunner:
                         seq_q = q_heads[:, start:end, :][:, mask_query_positions, :]
                         scale = attention.scale if attention.scale is not None else attention.head_dim ** -0.5
                         attn_scores = torch.matmul(seq_q, affix_k.transpose(-2, -1)) * scale
-                        attn_weights = torch.softmax(attn_scores, dim=-1)
+                        # The softmax spans the precomputed affix keys and the non-affix keys computed
+                        # in this pass; only the weights on affix keys are then summed.
+                        probe_k = k.reshape(-1, attention.num_kv_heads, attention.head_dim)[start:end]
+                        probe_k = probe_k.permute(1, 0, 2)
+                        if num_groups > 1:
+                            probe_k = probe_k.repeat_interleave(num_groups, dim=0)
+                        probe_scores = torch.matmul(seq_q, probe_k.transpose(-2, -1)) * scale
+                        log_denominator = torch.logsumexp(
+                            torch.cat((attn_scores, probe_scores), dim=-1).float(),
+                            dim=-1,
+                            keepdim=True,
+                        )
+                        attn_weights = torch.exp(attn_scores.float() - log_denominator)
                         token_importance = attn_weights.sum(dim=-2).sum(dim=-2)
                         importance_sum[batch_idx].add_(token_importance.float())
                     return original_forward(q, k, v)

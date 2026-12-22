@@ -29,6 +29,8 @@ GSM8K_PROMPT_STYLE = "gsm8k"
 MBPP_PROMPT_STYLE = "mbpp"
 BABILONG_QA1_PROMPT_STYLE = "babilong_qa1"
 RAW_PROMPT_STYLE = "raw"
+# LLaDA's chat template appends this assistant header even with add_generation_prompt=False.
+LLADA_ASSISTANT_GENERATION_PROMPT = "<|start_header_id|>assistant<|end_header_id|>\n\n"
 CUSTOM_LM_EVAL_TASKS_PATH = Path(__file__).resolve().parent.parent / "lm_eval_tasks"
 
 PREFIX_QUERY_TEMPLATE = "Question: {question}\nLet's think step by step.\nAnswer:"
@@ -785,6 +787,9 @@ class LLaDAEvalHarness(LM):
             add_generation_prompt=False,
             tokenize=False,
         )
+        # The request has the next user turn here, so the unrequested assistant header is not affix.
+        if self.model_type == "llada" and chat.endswith(LLADA_ASSISTANT_GENERATION_PROMPT):
+            chat = chat[:-len(LLADA_ASSISTANT_GENERATION_PROMPT)]
         return self.tokenizer(chat)["input_ids"]
 
     def _build_prefix_input_ids(self, question):

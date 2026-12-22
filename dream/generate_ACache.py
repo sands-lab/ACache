@@ -289,8 +289,15 @@ def compute_attention_importance_cross_affix(
                 affix_k_rot = repeat_kv(affix_k_rot, self.num_key_value_groups)
 
                 scaling = self.head_dim ** -0.5
-                attention_scores = torch.matmul(q_rot, affix_k_rot.transpose(2, 3)) * scaling
-                attention_weights = torch.softmax(attention_scores, dim=-1)
+                # The softmax spans the precomputed affix keys and the non-affix keys computed
+                # in this pass; only the weights on affix keys are then summed.
+                probe_k = self.k_proj(hidden_states).view(
+                    local_bsz, local_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
+                _, probe_k_rot = apply_rotary_pos_emb(probe_k, probe_k, query_cos, query_sin)
+                probe_k_rot = repeat_kv(probe_k_rot, self.num_key_value_groups)
+                all_k_rot = torch.cat((affix_k_rot, probe_k_rot), dim=2)
+                attention_scores = torch.matmul(q_rot, all_k_rot.transpose(2, 3)) * scaling
+                attention_weights = torch.softmax(attention_scores, dim=-1)[..., :affix_len]
 
                 mask_weights = mask_query_mask[:local_bsz, :local_len][:, None, :, None].to(attention_weights.dtype)
                 token_importance = (attention_weights * mask_weights).sum(dim=-2).sum(dim=-2)

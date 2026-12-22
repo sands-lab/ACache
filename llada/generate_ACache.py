@@ -84,12 +84,6 @@ def compute_attention_importance_cross_affix(
         dtype=torch.long,
     )
     probe_position_ids = torch.cat((prefix_positions, suffix_positions))
-    affix_position_ids = torch.arange(
-        affix_start,
-        affix_start + affix_len,
-        device=full_input_ids.device,
-        dtype=torch.long,
-    )
 
     with torch.no_grad():
         if affix_len <= 0:
@@ -136,45 +130,55 @@ def compute_attention_importance_cross_affix(
                 cache_position_ids=None,
                 **extra_kwargs,
             ):
+                # The softmax spans the precomputed affix keys and the non-affix keys computed
+                # in this pass; only the weights on affix keys are then summed.
                 x_normed = self.attn_norm(x)
                 if hasattr(self, "att_proj"):
-                    q, _, _ = self.att_proj(x_normed).split(self.fused_dims, dim=-1)
+                    q, projected_k, _ = self.att_proj(x_normed).split(self.fused_dims, dim=-1)
                 else:
                     q = self.q_proj(x_normed)
+                    projected_k = self.k_proj(x_normed)
 
                 if self.q_norm is not None and self.k_norm is not None:
                     q = self.q_norm(q)
+                    projected_k = self.k_norm(projected_k).to(dtype=projected_k.dtype)
 
                 bsz, seq_len, d_model = q.size()
-                q = q.view(bsz, seq_len, self.config.n_heads, d_model // self.config.n_heads).transpose(1, 2)
-                affix_k = affix_cache[layer_idx][0]
+                head_dim = d_model // self.config.n_heads
+                q = q.view(bsz, seq_len, self.config.n_heads, head_dim).transpose(1, 2)
+                projected_k = projected_k.view(
+                    bsz, seq_len, self.config.effective_n_kv_heads, head_dim
+                ).transpose(1, 2)
+                all_k = layer_past[0].clone()
+                all_k[:, :, probe_position_ids] = projected_k
 
                 if hasattr(self, "rotary_emb") and self.rotary_emb is not None:
                     # Cache stores keys before RoPE, so apply RoPE here:
                     # - q uses the dynamic probe positions
-                    # - affix_k uses absolute affix positions in the full prompt
+                    # - keys use their absolute positions in the full prompt
                     q, _ = self.rotary_emb(
                         q,
                         q,
                         position_ids=probe_position_ids,
                         rotate_key_full=True,
                     )
-                    _, affix_k = self.rotary_emb(
-                        affix_k,
-                        affix_k,
-                        position_ids=affix_position_ids,
+                    _, all_k = self.rotary_emb(
+                        all_k,
+                        all_k,
+                        position_ids=torch.arange(L, device=full_input_ids.device),
                         rotate_key_full=False,
                     )
 
                 num_key_value_groups = self.config.n_heads // self.config.effective_n_kv_heads
                 if num_key_value_groups > 1:
-                    affix_k = affix_k.repeat_interleave(num_key_value_groups, dim=1)
+                    all_k = all_k.repeat_interleave(num_key_value_groups, dim=1)
 
-                head_dim = d_model // self.config.n_heads
                 scaling = 1.0 / (head_dim ** 0.5)
-                attention_scores = torch.matmul(q, affix_k.transpose(-2, -1)) * scaling
-                attention_scores = attention_scores.view(bsz, self.config.n_heads, seq_len, affix_k.shape[-2])
-                attention_weights = torch.softmax(attention_scores, dim=-1)
+                attention_scores = torch.matmul(q, all_k.transpose(-2, -1)) * scaling
+                attention_scores = attention_scores.view(bsz, self.config.n_heads, seq_len, all_k.shape[-2])
+                attention_weights = torch.softmax(attention_scores, dim=-1)[
+                    ..., affix_start:affix_start + affix_len
+                ]
 
                 mask_weights = mask_query_mask[:, None, :, None].to(attention_weights.dtype)
                 token_importance = (attention_weights * mask_weights).sum(dim=-2).sum(dim=-2)

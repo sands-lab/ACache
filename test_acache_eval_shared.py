@@ -774,6 +774,24 @@ class ACacheEvalSharedTests(unittest.TestCase):
         self.assertEqual((affix_start, affix_end), (0, len("system:SYS")))
         self.assertEqual((generation_start, generation_end), (len(input_ids), len(input_ids) + 8))
 
+    def test_fewshot_prefix_excludes_unconditional_assistant_header(self):
+        harness = DummyUnconditionalGenerationSharedPrefixHarness(affix_type="prefix")
+        harness.shared_prefix_text = None
+        messages = [
+            {"role": "user", "content": "Q0"},
+            {"role": "assistant", "content": "A0"},
+        ]
+        harness._build_prefix_fewshot_messages = lambda state_name="default": (messages, [])
+        harness.device = "cpu"
+        harness.anchor_ratio = 0.2
+        harness.model = lambda *args, **kwargs: SimpleNamespace(past_key_values=None)
+
+        state = harness._build_affix_state()
+        input_ids, affix_start, affix_end, _, _ = harness._build_input_ids_with_affix("Q1", state)
+
+        self.assertEqual((affix_start, affix_end), (0, len("user:Q0|assistant:A0")))
+        self.assertEqual(input_ids[affix_start:affix_end], state["prefix_affix_token_ids"])
+
     def test_shared_prefix_excludes_unconditional_assistant_header(self):
         harness = DummyUnconditionalGenerationSharedPrefixHarness(affix_type="prefix")
         prefix_messages, sampled_examples = harness._build_prefix_fewshot_messages()

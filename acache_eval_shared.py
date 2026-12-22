@@ -589,9 +589,9 @@ class ACacheEvalHarnessMixin:
                         prefix_fewshot_messages,
                     )
                 else:
-                    prefix_affix_token_ids = self._tokenize_chat_messages(
+                    # Strips the assistant header that LLaDA's template appends unrequested.
+                    prefix_affix_token_ids = self._tokenize_shared_prefix_affix_messages(
                         prefix_fewshot_messages,
-                        add_generation_prompt=False,
                     )
                 state["prefix_affix_token_ids"] = prefix_affix_token_ids
                 state["affix_length"] = len(prefix_affix_token_ids)
@@ -1343,7 +1343,7 @@ class ACacheEvalHarnessMixin:
                 )
             affix_start = 0
             affix_end = min(affix_length, len(input_ids))
-            if self._has_shared_prefix():
+            if affix_length > 0:
                 expected_affix_ids = affix_state.get("prefix_affix_token_ids")
                 actual_affix_ids = input_ids[affix_start:affix_end]
                 if expected_affix_ids is None:
@@ -1466,7 +1466,8 @@ class ACacheEvalHarnessMixin:
         """Decode a generated span without allowing an invalid ID to abort a run."""
         try:
             return self.tokenizer.decode(token_ids, skip_special_tokens=False)
-        except OverflowError as exc:
+        except (OverflowError, TypeError) as exc:
+            # Dream's tokenizer raises TypeError for IDs that have no token string.
             if isinstance(token_ids, torch.Tensor):
                 values = [int(value) for value in token_ids.detach().flatten().cpu().tolist()]
             else:

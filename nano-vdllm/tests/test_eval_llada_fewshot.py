@@ -299,6 +299,30 @@ def test_plain_shared_prefix_is_exact_cached_request_prefix(monkeypatch):
     assert input_ids == [ord(char) for char in f"{prefix_text}Question and choices"]
 
 
+def test_llada_fewshot_prefix_excludes_unrequested_assistant_header(monkeypatch):
+    module = _load_eval_llada_module(monkeypatch)
+    header = module.LLADA_ASSISTANT_GENERATION_PROMPT
+
+    class Tokenizer:
+        def apply_chat_template(self, messages, add_generation_prompt, tokenize=False):
+            # Like LLaDA's template, append the header whatever add_generation_prompt is.
+            return "".join(f"<{m['role']}>{m['content']}" for m in messages) + header
+
+        def __call__(self, text):
+            return {"input_ids": [ord(char) for char in text]}
+
+    harness = object.__new__(module.LLaDAEvalHarness)
+    harness.tokenizer = Tokenizer()
+    harness.model_type = "llada"
+    harness.shared_prefix_text = None
+    harness.prefix_fewshot_messages = [
+        {"role": "user", "content": "Q0"},
+        {"role": "assistant", "content": "A0"},
+    ]
+
+    assert harness._build_prefix_affix_token_ids() == [ord(c) for c in "<user>Q0<assistant>A0"]
+
+
 def test_raw_prompt_style_preserves_arc_request(monkeypatch):
     module = _load_eval_llada_module(monkeypatch)
     harness = object.__new__(module.LLaDAEvalHarness)

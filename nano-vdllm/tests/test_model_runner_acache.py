@@ -687,6 +687,88 @@ def test_full_recomputation_matches_baseline_for_all_affix_layouts(
     torch.testing.assert_close(acache_logits, baseline_logits, rtol=5e-2, atol=5e-2)
 
 
+def _tiny_llada_config():
+    return dict(
+        vocab_size=128, embedding_size=128, d_model=64, n_heads=4, n_kv_heads=4, n_layers=2,
+        mlp_hidden_size=64, activation_type="silu", block_type="llama", rope=True,
+        attention_dropout=0.0, residual_dropout=0.0, embedding_dropout=0.0,
+        eos_token_id=0, pad_token_id=0, mask_token_id=127,
+    )
+
+
+def test_hf_anchor_importance_is_normalized_over_all_keys():
+    config_module, model_module, generate = _load_hf_llada_acache_modules()
+    config = _tiny_llada_config()
+    torch.manual_seed(19)
+    model = model_module.LLaDAModelLM(
+        config_module.LLaDAConfig(**config, flash_attention=False, init_device="cpu")
+    ).eval()
+    affix, request, num_masks = list(range(1, 17)), list(range(30, 36)), 8
+    full_input = torch.tensor([affix + request + [127] * num_masks])
+    with torch.inference_mode():
+        cache = model(full_input[:, :len(affix)], use_cache=True).past_key_values
+        importance = generate.compute_attention_importance_cross_affix(
+            model, full_input, cache, mask_id=127, affix_start=0
+        )
+
+    # Normalizing over affix keys alone would make the scores sum to exactly this total.
+    total = config["n_layers"] * config["n_heads"] * num_masks
+    assert 0 < importance.sum().item() < 0.9 * total
+
+
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA is required for the runtime selector")
+@pytest.mark.parametrize("affix_start", [0, 3])
+def test_runtime_anchor_importance_matches_hugging_face(monkeypatch, affix_start):
+    config_module, model_module, generate = _load_hf_llada_acache_modules()
+    device = torch.device("cuda")
+    config = _tiny_llada_config()
+    torch.manual_seed(19)
+    hf_model = model_module.LLaDAModelLM(
+        config_module.LLaDAConfig(**config, flash_attention=False, init_device="cpu")
+    ).to(device=device, dtype=torch.bfloat16).eval()
+    nano_config = LLaDAConfig(
+        **config, block_group_size=1, max_sequence_length=128, train_max_sequence_length=128
+    )
+    nano_model = LLaDAModelLM(nano_config, init_params=True)
+    nano_model.load_state_dict(hf_model.state_dict(), strict=True)
+    nano_model = nano_model.to(device=device, dtype=torch.bfloat16).eval()
+
+    affix, request = list(range(1, 17)), list(range(30, 36))
+    affix_end = affix_start + len(affix)
+    seq = Sequence(
+        request[:affix_start] + affix + request[affix_start:],
+        gen_length=8, block_length=8, cache_block_size=8, mask_id=127,
+        prompt_affix_start=affix_start, prompt_affix_end=affix_end,
+    )
+    full_input = torch.tensor([seq.token_ids], device=device)
+    with torch.inference_mode():
+        cache = hf_model(full_input[:, affix_start:affix_end], use_cache=True).past_key_values
+        expected = generate.compute_attention_importance_cross_affix(
+            hf_model, full_input, cache, mask_id=127, affix_start=affix_start
+        )[0].float()
+
+    runner = ModelRunner(nano_model, Config(
+        hf_config=nano_config, mask_id=127, recompute_batch_size=1, max_num_seqs=4,
+        gen_length=8, block_length=8, cache_block_size=8, num_kvcache_blocks=16,
+        temperature=0.0, threshold=0.0, enable_acache=True, anchor_ratio=0.25,
+        selection_mode="top", use_reference_attention=False,
+    ))
+    runner._precompute_shared_prefix(list(runner._prepare_acache([seq])))
+    captured = []
+    real_topk = torch.topk
+
+    def recording_topk(values, *args, **kwargs):
+        if values.dim() == 1 and values.numel() == len(affix):
+            captured.append(values.detach().float().clone())
+        return real_topk(values, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "topk", recording_topk)
+    runner._compute_anchor_positions(seq)
+
+    assert len(captured) == 1
+    assert (captured[0] - expected).norm() / expected.norm() < 0.02
+
+
 @pytest.mark.skipif(
     not CUDA_AVAILABLE,
     reason="CUDA is required for Hugging Face semantic parity tests",
